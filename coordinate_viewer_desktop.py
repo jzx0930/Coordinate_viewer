@@ -588,12 +588,50 @@ def register_meas_panels(mx, my, hx, hy, anchors, cell=0.065, iters=15):
                 bi[u] = hi[u]
         return bi, bd
 
+    occ = cidx >= 0
+
+    def count_occ(rx, ry):
+        jx = ((rx - x0) / cell).astype(int)
+        jy = ((ry - y0) / cell).astype(int)
+        m = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny)
+        return int(occ[jx[m], jy[m]].sum())
+
     def block_map(b, anc):
-        mcx, mcy = b["cx"], b["cy"]
-        R = R0.copy()
-        sa = np.array([sx * (anc[0] - mcx), anc[1] - mcy])
-        t = np.array([anc[2], anc[3]]) - R @ sa
-        S = np.stack([sx * (b["px"] - mcx), b["py"] - mcy])
+        """以錨點為軸心：平移由錨點釘死，旋轉角由該面板自己搜尋
+        （不依賴整體配準的角度，避免『錨點與自動旋轉矛盾』），再 ICP 收斂。"""
+        ax, ay, qx, qy = anc
+        px, py = b["px"], b["py"]
+        if len(px) > 3000:
+            sub = np.linspace(0, len(px) - 1, 3000).astype(int)
+            spx, spy = px[sub], py[sub]
+        else:
+            spx, spy = px, py
+        # 以錨點為軸心，「翻轉 × 旋轉角」都由該面板自己搜尋
+        best = (-1, 0.0, sx)
+        for fsx in (1.0, -1.0):
+            Xs = fsx * (spx - ax)
+            Ys = spy - ay
+            for dg in np.arange(0.0, 360.0, 1.0):
+                thh = math.radians(dg)
+                c, s = math.cos(thh), math.sin(thh)
+                cc = count_occ(Xs * c - Ys * s + qx, Xs * s + Ys * c + qy)
+                if cc > best[0]:
+                    best = (cc, dg, fsx)
+        dg0, bsx = best[1], best[2]
+        Xs = bsx * (spx - ax)
+        Ys = spy - ay
+        for dg in np.arange(dg0 - 1.5, dg0 + 1.5, 0.05):
+            thh = math.radians(dg)
+            c, s = math.cos(thh), math.sin(thh)
+            cc = count_occ(Xs * c - Ys * s + qx, Xs * s + Ys * c + qy)
+            if cc > best[0]:
+                best = (cc, dg, bsx)
+        thh = math.radians(best[1])
+        bsx = best[2]
+        R = np.array([[math.cos(thh), -math.sin(thh)],
+                      [math.sin(thh),  math.cos(thh)]])
+        t = np.array([qx, qy])
+        S = np.stack([bsx * (px - ax), py - ay])
         for _ in range(iters):
             P = R @ S + t[:, None]
             bi, bd = nearest(P[0], P[1])
@@ -612,24 +650,37 @@ def register_meas_panels(mx, my, hx, hy, anchors, cell=0.065, iters=15):
                 Rn = Vt.T @ U.T
             R = Rn
             t = qc[:, 0] - R @ scn[:, 0]
+        # 品質統計：該面板擬合率 + 錨點殘差
+        P = R @ S + t[:, None]
+        bi, bd = nearest(P[0], P[1])
+        fit = float(((bi >= 0) & (bd < cell ** 2)).mean())
+        pa = R @ np.array([0.0, 0.0]) + t     # 錨點轉換後位置
+        ares = float(np.hypot(pa[0] - qx, pa[1] - qy))
 
         def f(x, y):
-            s2 = np.stack([sx * (np.asarray(x, float) - mcx),
-                           np.asarray(y, float) - mcy])
+            s2 = np.stack([bsx * (np.asarray(x, float) - ax),
+                           np.asarray(y, float) - ay])
             p = R @ s2 + t[:, None] if s2.ndim > 1 else R @ s2 + t
             return (p[0], p[1])
-        return f
+        return f, fit, ares
 
     blocks = _cluster_blocks(mx, my)
-    maps, cents = [], []
-    for b in blocks:
+    maps, cents, diag = [], [], []
+    for bi_, b in enumerate(blocks):
         anc = None
         for a in anchors:
             if (b["xlo"] - 0.3 <= a[0] <= b["xhi"] + 0.3
                     and b["ylo"] - 0.3 <= a[1] <= b["yhi"] + 0.3):
                 anc = a
                 break
-        maps.append(block_map(b, anc) if anc is not None else g["T"])
+        if anc is not None:
+            f, fit, ares = block_map(b, anc)
+            maps.append(f)
+            diag.append(f"面板{bi_ + 1}：擬合 {fit * 100:.1f}%、"
+                        f"錨點誤差 {ares:.3f}mm")
+        else:
+            maps.append(g["T"])
+            diag.append(f"面板{bi_ + 1}：⚠ 無錨點，使用整體自動配準")
         cents.append((b["cx"], b["cy"]))
     cents = np.array(cents, float)
 
@@ -652,7 +703,139 @@ def register_meas_panels(mx, my, hx, hy, anchors, cell=0.065, iters=15):
                 ox[m] = cxx
                 oy[m] = cyy
         return (ox, oy)
+    T.diag = diag      # 各面板品質資訊（供確認對話框顯示）
     return T
+
+
+def parse_nc_file(path):
+    """解析 LCH 加工 .nc：依 Operation 1~4 區段抽取數值 G 碼路徑
+    （G00/G01 直線、G02/G03 圓弧含整圓），StartJob→AbortJob 之間視為加工。
+    回傳 [ {op, cut, pts:[(x,y),...]}, ... ]；微孔（DrillDataSet 振鏡批次）不在其中。"""
+    txt = open(path, encoding="utf-8", errors="replace").read()
+    op = 0
+    cutting = False
+    cur = None
+    segs = []
+    seen = {}          # NC 內實際編號 → 依出現順序的 1,2,3,…
+    num = r"(-?\d+\.?\d*)"
+    re_op = re.compile(r"Operation\s+(\d+)\s*-")
+    re_xy = re.compile(r"\bG0?([0123])\b[^X]*X" + num + r"\s*Y" + num)
+    re_ij = re.compile(r"I" + num + r"\s*J" + num)
+    for ln in txt.splitlines():
+        m = re_op.search(ln)
+        if m:
+            actual = int(m.group(1))
+            if actual not in seen:
+                seen[actual] = len(seen) + 1
+            op = seen[actual]
+            continue
+        if "StartJob" in ln:
+            cutting = True
+        if "AbortJob" in ln:
+            cutting = False
+        m = re_xy.search(ln)
+        if not m:
+            continue
+        g = int(m.group(1))
+        x, y = float(m.group(2)), float(m.group(3))
+        if g in (2, 3):
+            mij = re_ij.search(ln)
+            if mij and cur is not None:
+                i, j = float(mij.group(1)), float(mij.group(2))
+                cx, cy = cur[0] + i, cur[1] + j
+                r = math.hypot(i, j)
+                a0 = math.atan2(cur[1] - cy, cur[0] - cx)
+                a1 = math.atan2(y - cy, x - cx)
+                if abs(cur[0] - x) < 1e-9 and abs(cur[1] - y) < 1e-9:
+                    sweep = 2 * math.pi          # 整圓
+                else:
+                    sweep = (a1 - a0) % (2 * math.pi)
+                if g == 2 and sweep > 0:
+                    sweep -= 2 * math.pi          # G02 順時針
+                n = max(12, int(abs(sweep) / (2 * math.pi) * 48))
+                pts = [(cx + r * math.cos(a0 + sweep * k / n),
+                        cy + r * math.sin(a0 + sweep * k / n))
+                       for k in range(n + 1)]
+                segs.append(dict(op=op, cut=cutting, pts=pts))
+                cur = (x, y)
+                continue
+        if cur is not None:
+            segs.append(dict(op=op, cut=cutting and g != 0, pts=[cur, (x, y)]))
+        cur = (x, y)
+    return segs
+
+
+NC_OP_COLORS = {1: "#2ecc71", 2: "#3498db", 3: "#ff8c42", 4: "#b678f0"}
+NC_MOVE_COLOR = "#8a8f98"
+
+
+def nc_operation_order(path):
+    """回傳 .nc 內 Operation 區段的實際編號（依出現順序，例如 [74,75,76,77]）。"""
+    txt = open(path, encoding="utf-8", errors="replace").read()
+    order = []
+    for m in re.finditer(r"Operation\s+(\d+)\s*-", txt):
+        a = int(m.group(1))
+        if a not in order:
+            order.append(a)
+    return order
+
+
+def parse_nc_loops(path):
+    """統計 .nc 各 Operation 的 CutRepeat 迴圈處數：{順序編號: 迴圈站點數}。
+    Operation 依出現順序重新編號為 1,2,3,…（與 parse_nc_file 一致）。"""
+    txt = open(path, encoding="utf-8", errors="replace").read()
+    seen = {}
+    out = {}
+    re_op = re.compile(r"Operation\s+(\d+)\s*-")
+    re_loop = re.compile(r"while\s*\(\s*Count\s*<\s*Operation\[(\d+)\]"
+                         r"\.CutRepeat\s*\)")
+    for ln in txt.splitlines():
+        m = re_op.search(ln)
+        if m:
+            a = int(m.group(1))
+            if a not in seen:
+                seen[a] = len(seen) + 1
+            continue
+        m = re_loop.search(ln)
+        if m:
+            a = int(m.group(1))
+            if a not in seen:
+                seen[a] = len(seen) + 1
+            o = seen[a]
+            out[o] = out.get(o, 0) + 1
+    return out
+
+
+def find_nc_cutrepeat(nc_path, order=None):
+    """在 .nc 同層（或 ProgramObjects）找 Operation.csv，讀出各 Operation 的
+    CutRepeat 實際次數：{順序編號: 次數}；找不到回傳 None。
+    order＝.nc 內實際編號清單（例如 [74,75,76,77]），用它對到 CSV 的列。"""
+    d = os.path.dirname(os.path.abspath(nc_path))
+    cands = [os.path.join(d, "Operation.csv"),
+             os.path.join(d, "ProgramObjects", "Operation.csv"),
+             os.path.join(os.path.dirname(d), "ProgramObjects",
+                          "Operation.csv")]
+    if not order:
+        order = [1, 2, 3, 4]
+    for c in cands:
+        if not os.path.isfile(c):
+            continue
+        try:
+            df = read_csv(c)
+        except Exception:  # noqa: BLE001
+            continue
+        col = next((cc for cc in df.columns
+                    if "cutrepeat" in str(cc).lower()), None)
+        if col is None:
+            continue
+        vals = pd.to_numeric(df[col], errors="coerce")
+        out = {}
+        for seq, actual in enumerate(order, 1):
+            if 0 <= actual < len(vals) and np.isfinite(vals.iloc[actual]):
+                out[seq] = int(vals.iloc[actual])
+        if out:
+            return out
+    return None
 
 
 # ===================== 表格模型（虛擬化，支援上萬列） =====================
@@ -1582,10 +1765,10 @@ class MeasTab(QtWidgets.QWidget):
         self.apply()
 
     def _anchored_panels(self):
-        """回傳這個量測檔已被錨定的面板編號集合。"""
+        """回傳這個量測檔已被錨定的面板編號集合（錨點以檔名為鍵）。"""
         done = set()
-        for (mt, rid, region, hidx) in self.app._anchors:
-            if mt is not self or rid not in self.ids:
+        for (key, rid, region, hidx) in self.app._anchors:
+            if key != self.fname or rid not in self.ids:
                 continue
             p = self.ids.index(rid)
             x, y = self.xv[p], self.yv[p]
@@ -1812,6 +1995,90 @@ class OverlayTab(QtWidgets.QWidget):
 
 
 # ===================== 延遲分頁 =====================
+class NCTab(QtWidgets.QWidget):
+    """NC 檔分頁：依 Operation 1~4 分色畫出加工路徑（灰虛線＝定位移動）。
+    滾輪以游標為中心縮放、可拖曳平移。"""
+
+    def __init__(self, segs, fname="", info=None):
+        super().__init__()
+        info = info or {}
+        loops = info.get("loops", {})       # {op: 迴圈站點數}
+        reps = info.get("cutrepeat")        # {op: CutRepeat 次數} 或 None
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        bar = QtWidgets.QHBoxLayout()
+        rb = QtWidgets.QPushButton("⟲ 重置")
+        bar.addWidget(rb)
+        stats = {}
+        for s in segs:
+            stats.setdefault(s["op"], [0, 0])[0 if s["cut"] else 1] += 1
+        parts = []
+        for o in sorted(stats):
+            c = NC_OP_COLORS.get(o, "#ffffff")
+            seg_txt = f"加工 {stats[o][0]} 段"
+            if o in loops:
+                if reps and o in reps:
+                    seg_txt += (f"、迴圈 {loops[o]} 處 × 每處重複 "
+                                f"{reps[o]} 遍")
+                else:
+                    seg_txt += f"、迴圈 {loops[o]} 處（次數＝CutRepeat）"
+            order = info.get("order") or []
+            if o and 0 < o <= len(order) and order[o - 1] != o:
+                oname = f"Operation {o}（NC 內編號 {order[o - 1]}）"
+            elif o:
+                oname = f"Operation {o}"
+            else:
+                oname = "未標示 Operation（白色）"
+            parts.append(f"<span style='color:{c}'>■ {oname}"
+                         f"（{seg_txt}）</span>")
+        parts.append(f"<span style='color:{NC_MOVE_COLOR}'>-- 定位移動（非加工）"
+                     "</span>")
+        rep_note = ("" if reps else
+                    "　※ 同資料夾找不到 Operation.csv，"
+                    "迴圈實際次數（CutRepeat）未知")
+        lbl = QtWidgets.QLabel(f"<b>檔案：{fname}</b>　" + "　".join(parts) +
+                               "　（StartJob→AbortJob 之間為加工；"
+                               "微孔振鏡批次不在 NC 內）" + rep_note)
+        lbl.setTextFormat(QtCore.Qt.RichText)
+        lbl.setWordWrap(True)
+        bar.addWidget(lbl, 1)
+        lay.addLayout(bar)
+
+        self.plot = pg.PlotWidget()
+        self.plot.setAspectLocked(True)
+        self.plot.showGrid(x=True, y=True, alpha=0.2)
+        self.plot.setTitle(f"NC Operation 路徑圖（{fname}）")
+        self.plot.setLabel("bottom", "X (mm)")
+        self.plot.setLabel("left", "Y (mm)")
+        green = pg.mkPen((0, 160, 0), style=QtCore.Qt.DotLine)
+        self.plot.addItem(pg.InfiniteLine(pos=0, angle=0, pen=green))
+        self.plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=green))
+        lay.addWidget(self.plot)
+        rb.clicked.connect(lambda: self.plot.autoRange())
+
+        # 依 (op, 是否加工) 聚合成單一路徑（NaN 分隔），繪圖效率高
+        groups = {}
+        for s in segs:
+            groups.setdefault((s["op"], s["cut"]), []).append(s["pts"])
+        # 先畫定位（灰虛線），再畫加工（各 Op 色蓋在上面）
+        for cut_pass in (False, True):
+            for (o, cut), plist in groups.items():
+                if cut != cut_pass:
+                    continue
+                xs, ys = [], []
+                for pts in plist:
+                    xs += [p[0] for p in pts] + [np.nan]
+                    ys += [p[1] for p in pts] + [np.nan]
+                if cut:
+                    pen = pg.mkPen(NC_OP_COLORS.get(o, "#ffffff"), width=2)
+                else:
+                    pen = pg.mkPen(NC_MOVE_COLOR, width=1,
+                                   style=QtCore.Qt.DashLine)
+                self.plot.plot(np.array(xs), np.array(ys), pen=pen,
+                               connect="finite")
+        self.plot.autoRange()
+
+
 class LazyTab(QtWidgets.QWidget):
     def __init__(self, builder):
         super().__init__()
@@ -1848,14 +2115,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self._meas_tabs = []         # 目前的量測分頁（供更新錨點狀態）
         self._drill_loaded = False   # 是否已載入 DrillDataSet（依序隱藏才顯示）
 
+        self.nc_files = []           # list of (檔名, segs)：NC Operation 路徑分頁
+
         tb = self.addToolBar("main")
         tb.addAction("📁 上傳座標 CSV（可多選）", self.load_files)
         tb.addAction("📑 上傳 DrillDataSet（排序）", self.load_drill)
         tb.addAction("📐 上傳量測原始檔", self.load_meas)
-        tb.addAction("清除全部", self.clear_all)
-        tb.addSeparator()
+        tb.addAction("📄 上傳 NC 檔", self.load_nc)
+        # 伸縮空隔：把錨點/清除類按鈕推到工具列最右邊（與上傳類分開）
+        _sp = QtWidgets.QWidget()
+        _sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                          QtWidgets.QSizePolicy.Preferred)
+        tb.addWidget(_sp)
         tb.addAction("➕ 設面板錨點", self.add_anchor)
         tb.addAction("🧹 清除錨點", self.clear_anchors)
+        tb.addSeparator()
+        tb.addAction("清除全部", self.clear_all)
 
         central = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(central)
@@ -1888,25 +2163,52 @@ class MainWindow(QtWidgets.QMainWindow):
     def _clear_pages(self):
         for b in list(self.btn_group.buttons()):
             self.btn_group.removeButton(b)
-            self.sel_lay.removeWidget(b)
-            b.deleteLater()
+        for w in list(getattr(self, "_page_wrap", {}).values()):
+            self.sel_lay.removeWidget(w)
+            w.deleteLater()
         while self.stack.count():
             w = self.stack.widget(0)
             self.stack.removeWidget(w)
             w.deleteLater()
         self._page_btn = {}
+        self._page_wrap = {}
 
     def add_page(self, title, page, pos=None, select=False):
+        """分頁鈕：大小剛好容納標題；除「說明/合併顯示」外，
+        ✕ 關閉鈕放在分頁『內部』右側。"""
         btn = QtWidgets.QPushButton(title)
         btn.setCheckable(True)
         btn.setCursor(QtCore.Qt.PointingHandCursor)
+        closable = title not in ("說明", "🔗 合併顯示")
+        pad_r = 26 if closable else 12
         btn.setStyleSheet(
-            "QPushButton{padding:5px 12px;border-radius:4px;}"
+            f"QPushButton{{padding:5px {pad_r}px 5px 12px;border-radius:4px;}}"
             "QPushButton:checked{background:#3d6ea5;color:white;"
             "font-weight:bold;}")
+        btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                          QtWidgets.QSizePolicy.Fixed)
+        if closable:
+            # ✕ 放在按鈕內部右側（按鈕右邊留 padding 容納）
+            inl = QtWidgets.QHBoxLayout(btn)
+            inl.setContentsMargins(0, 0, 4, 0)
+            inl.setSpacing(0)
+            inl.addStretch(1)
+            cb = QtWidgets.QPushButton("✕", btn)
+            cb.setFixedSize(18, 18)
+            cb.setCursor(QtCore.Qt.PointingHandCursor)
+            cb.setToolTip("關閉此分頁")
+            cb.setStyleSheet(
+                "QPushButton{border:none;border-radius:9px;color:#9aa0a8;"
+                "background:transparent;padding:0;font-size:11px;}"
+                "QPushButton:hover{background:#a33;color:white;}")
+            cb.clicked.connect(lambda _=False, p=page: self.close_page(p))
+            inl.addWidget(cb)
         self.btn_group.addButton(btn)
         self.stack.addWidget(page)
         self._page_btn[page] = btn
+        if not hasattr(self, "_page_wrap"):
+            self._page_wrap = {}
+        self._page_wrap[page] = btn
         if pos is None:
             self.sel_lay.addWidget(btn)
         else:
@@ -1915,6 +2217,40 @@ class MainWindow(QtWidgets.QMainWindow):
         if select:
             self._select(page)
         return btn
+
+    def close_page(self, page):
+        """關閉單一分頁：依標題判斷要移除哪筆資料，或僅移除頁面（疊合圖）。"""
+        btn = self._page_btn.get(page)
+        title = btn.text() if btn is not None else ""
+        if title.startswith("📐 "):
+            name = title[2:]
+            self.meas_files = [(n, m) for n, m in self.meas_files if n != name]
+            self.rebuild()
+        elif title.startswith("📄 "):
+            name = title[2:]
+            self.nc_files = [(n, s) for n, s in self.nc_files if n != name]
+            self.rebuild()
+        elif title == "🟥 疊合圖":
+            self._remove_page(page)
+            self._sync = None
+        else:
+            # 單一座標區域分頁：從資料集中移除該區域
+            self.datasets = [d for d in self.datasets if d[0] != title]
+            self._recolor()
+            self.rebuild()
+
+    def _remove_page(self, page):
+        btn = self._page_btn.pop(page, None)
+        wrap = getattr(self, "_page_wrap", {}).pop(page, None)
+        if btn is not None:
+            self.btn_group.removeButton(btn)
+        if wrap is not None:
+            self.sel_lay.removeWidget(wrap)
+            wrap.deleteLater()
+        self.stack.removeWidget(page)
+        page.deleteLater()
+        if self.stack.count():
+            self._select(self.stack.widget(0))
 
     def _select(self, page):
         if isinstance(page, LazyTab):
@@ -2023,9 +2359,50 @@ class MainWindow(QtWidgets.QMainWindow):
         if errs:
             self._warn("量測原始檔載入失敗", "以下檔案無法載入：\n\n" + "\n".join(errs))
 
+    def load_nc(self):
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "選擇 NC 檔（可多選）", "", "NC (*.nc);;所有檔案 (*)")
+        if not paths:
+            return
+        errs = []
+        for p in paths:
+            name = os.path.basename(p)
+            try:
+                segs = parse_nc_file(p)
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"• {name}\n    解析發生錯誤：{e}")
+                continue
+            if not segs:
+                errs.append(f"• {name}\n    檔案裡找不到 Operation 區段的"
+                            "數值 G 碼座標（可能不是 LCH 加工 .nc）。")
+                continue
+            order = nc_operation_order(p)
+            info = {"loops": parse_nc_loops(p),
+                    "cutrepeat": find_nc_cutrepeat(p, order),
+                    "order": order}
+            self.nc_files = [t for t in self.nc_files if t[0] != name]
+            self.nc_files.append((name, segs, info))
+            last = name
+        self.rebuild()
+        if errs:
+            self._warn("NC 檔載入失敗", "以下檔案無法載入：\n\n" + "\n".join(errs))
+        else:
+            self.status.showMessage(f"已載入 {len(self.nc_files)} 個 NC 檔")
+        # 自動切換到最新載入的 NC 分頁，並把分頁鈕捲進可視範圍
+        try:
+            for page, btn in self._page_btn.items():
+                if btn.text() == "📄 " + last:
+                    self._select(page)
+                    QtCore.QTimer.singleShot(
+                        0, lambda b=btn: self.sel.ensureWidgetVisible(b))
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
     def clear_all(self):
         self.datasets = []
         self.meas_files = []
+        self.nc_files = []
         self._drill_loaded = False
         self.rebuild()
 
@@ -2050,12 +2427,33 @@ class MainWindow(QtWidgets.QMainWindow):
         hy = np.concatenate(hy)
         # 解析此量測檔的面板錨點（量測矩形 ↔ 孔）
         anchors = self._resolve_anchors(meastab)
+        # 錨點壞掉（載檔後區域被移除、矩形缺座標等）→ 明講，不悄悄退回自動配準
+        if getattr(self, "_anchor_issues", None):
+            self._warn("部分錨點已失效",
+                       "以下錨點目前無效，將不會用於對位：\n\n• "
+                       + "\n• ".join(self._anchor_issues)
+                       + "\n\n請重新設定這些錨點（點量測矩形 → 點對應孔 → "
+                         "按「➕ 設面板錨點」）。")
+        # 檢查每個面板都有錨點；缺錨點的面板會退用整體轉換，位置可能不準
+        n_want = getattr(meastab, "n_panels", 1)
+        if anchors and len(anchors) < n_want:
+            self._warn("錨點數不足",
+                       f"此量測檔偵測到 {n_want} 塊面板，但目前有效錨點只有 "
+                       f"{len(anchors)} 個。\n缺錨點的面板會用整體自動配準，"
+                       "可能出現整排位移。建議補齊每塊面板的錨點再產生。")
         if anchors:
             self.status.showMessage(f"分面板錨點對位中…（{len(anchors)} 個錨點）")
             QtWidgets.QApplication.processEvents()
             T = register_meas_panels(meastab.xv, meastab.yv, hx, hy, anchors)
-            info = (f"使用 {len(anchors)} 個面板錨點分面板對位。\n\n"
-                    "每個面板依它的錨點各自對齊。要產生疊合圖嗎？")
+            qlines = "\n".join("　" + s for s in getattr(T, "diag", []))
+            info = (f"分面板錨點對位結果（{len(anchors)} 個錨點）：\n\n"
+                    f"{qlines}\n\n")
+            low = [s for s in getattr(T, "diag", [])
+                   if "擬合" in s and float(s.split("擬合 ")[1].split("%")[0]) < 75]
+            if low or any("⚠" in s for s in getattr(T, "diag", [])):
+                info += ("⚠ 有面板擬合率偏低或缺錨點——該面板的錨點可能"
+                         "點錯孔（或矩形選錯），建議重設該面板錨點。\n\n")
+            info += "要產生疊合圖嗎？"
             fmsg = f"分面板錨點對位（{len(anchors)} 錨點）"
         else:
             # 自動配準：找旋轉(+水平翻轉+微平移)讓最多量測點落在孔上
@@ -2093,12 +2491,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # 移除舊的疊合圖頁
         for page, btn in list(self._page_btn.items()):
             if btn.text() == "🟥 疊合圖":
-                self.btn_group.removeButton(btn)
-                self.sel_lay.removeWidget(btn)
-                btn.deleteLater()
-                self.stack.removeWidget(page)
-                page.deleteLater()
-                del self._page_btn[page]
+                self._remove_page(page)
                 break
         # 超規紅點 = 轉換後的座標
         over = meastab.over
@@ -2119,21 +2512,37 @@ class MainWindow(QtWidgets.QMainWindow):
                       "mcy": np.asarray(mcy, float)}
 
     def _resolve_anchors(self, meastab):
-        """把此 meastab 的錨點解析成 (ax, ay, cvx, cvy) 清單。"""
+        """把此 meastab 的錨點解析成 (ax, ay, cvx, cvy) 清單。
+        錨點以檔名為鍵，rebuild 後仍有效；壞掉的錨點記進 self._anchor_issues。"""
         out = []
-        for (mt, rid, region, hidx) in self._anchors:
-            if mt is not meastab or rid not in meastab.ids:
+        self._anchor_issues = []
+        for (key, rid, region, hidx) in self._anchors:
+            if key != meastab.fname:
+                continue
+            if rid not in meastab.ids:
+                self._anchor_issues.append(f"矩形 {rid} 不在此量測檔中")
                 continue
             p = meastab.ids.index(rid)
+            ax, ay = float(meastab.xv[p]), float(meastab.yv[p])
+            if not (np.isfinite(ax) and np.isfinite(ay)):
+                self._anchor_issues.append(f"矩形 {rid} 沒有中心座標（缺值）")
+                continue
             ds = next((d for d in self.datasets if d[0] == region), None)
             if ds is None:
+                self._anchor_issues.append(
+                    f"錨點區域 {region} 已不在載入的座標檔中")
                 continue
             _n, df, xc, yc, _c = ds
             if xc is None or yc is None or not (0 <= hidx < len(df)):
+                self._anchor_issues.append(
+                    f"{region} 第 {hidx} 孔不存在（該檔只有 {len(df)} 孔）")
                 continue
             cvx = float(pd.to_numeric(df[xc], errors="coerce").iloc[hidx])
             cvy = float(pd.to_numeric(df[yc], errors="coerce").iloc[hidx])
-            out.append((float(meastab.xv[p]), float(meastab.yv[p]), cvx, cvy))
+            if not (np.isfinite(cvx) and np.isfinite(cvy)):
+                self._anchor_issues.append(f"{region} 第 {hidx} 孔座標無效")
+                continue
+            out.append((ax, ay, cvx, cvy))
         return out
 
     def add_anchor(self):
@@ -2145,9 +2554,19 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         mtab, rid = self._last_meas
         region, idx = self._last_hole
+        # 檢查錨點矩形是否有中心座標（NaN 的錨點無效）
+        if rid in mtab.ids:
+            pp = mtab.ids.index(rid)
+            if not (np.isfinite(mtab.xv[pp]) and np.isfinite(mtab.yv[pp])):
+                self._warn("設面板錨點",
+                           f"矩形 {rid} 沒有 X/Y 中心座標（量測缺值），"
+                           "不能當錨點，請改選其他矩形。")
+                return
+        # 錨點以「檔名」為鍵儲存，之後載入其他檔案（rebuild）仍有效
+        key = mtab.fname
         self._anchors = [a for a in self._anchors
-                         if not (a[0] is mtab and a[1] == rid)]
-        self._anchors.append((mtab, rid, region, idx))
+                         if not (a[0] == key and a[1] == rid)]
+        self._anchors.append((key, rid, region, idx))
         self._refresh_anchor_states()
         self.status.showMessage(
             f"已設錨點：矩形 {rid} ↔ {region} 第 {idx} 孔"
@@ -2223,21 +2642,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync = None
         self._meas_tabs = []
         first = None
+        # 分頁順序：合併顯示 → 量測檔 → NC 檔 → 各區域單獨顯示
+        if self.datasets:
+            merged = LazyTab(lambda: CoordTab(self.datasets, True, self))
+            self._combined_lazy = merged
+            self.add_page("🔗 合併顯示", merged)
+            first = merged
         for fname, mdf in self.meas_files:
             mt = MeasTab(mdf, self, fname)
             self._meas_tabs.append(mt)
             self.add_page("📐 " + fname, mt)
             if first is None:
                 first = mt
-        if self.datasets:
-            merged = LazyTab(lambda: CoordTab(self.datasets, True, self))
-            self._combined_lazy = merged
-            self.add_page("🔗 合併顯示", merged)
+        for fname, segs, info in self.nc_files:
+            page = LazyTab(lambda s=segs, f=fname, i=info: NCTab(s, f, i))
+            self.add_page("📄 " + fname, page)
             if first is None:
-                first = merged
-            for d in self.datasets:
-                self.add_page(d[0],
-                              LazyTab(lambda d=d: CoordTab([d], False, self)))
+                first = page
+        for d in self.datasets:
+            self.add_page(d[0],
+                          LazyTab(lambda d=d: CoordTab([d], False, self)))
         if self.stack.count() == 0:
             hint = QtWidgets.QWidget()
             grid = QtWidgets.QGridLayout(hint)
@@ -2264,7 +2688,12 @@ class MainWindow(QtWidgets.QMainWindow):
             tr = cell(
                 "<b>📑 上傳 DrillDataSet（排序）</b><br>"
                 "DrillDataSet.csv 是 LCH 微孔加工區域的順序，"
-                "可自行排定加工順序，調換欄位即可。")
+                "可自行排定加工順序，調換欄位即可。<br><br>"
+                "<b>📄 上傳 NC 檔（Operation 路徑）</b><br>"
+                "載入 LCH 加工 .nc 程式（可多選），依 Operation 1~4 分色"
+                "畫出加工路徑，灰虛線＝定位移動；"
+                "StartJob→AbortJob 之間視為加工"
+                "（微孔振鏡批次不在 NC 內）。")
             bl = cell(
                 "<b>📐 上傳量測原始檔（可多選，支援 .csv 與 .xlsx）</b><br>"
                 "台超量測產出的原始檔直接載入即可，可一次選多個檔"
