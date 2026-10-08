@@ -769,6 +769,97 @@ NC_OP_COLORS = {1: "#2ecc71", 2: "#3498db", 3: "#ff8c42", 4: "#b678f0"}
 NC_MOVE_COLOR = "#8a8f98"
 
 
+def parse_dxf_file(path):
+    """解析 DXF：把 LINE/LWPOLYLINE/POLYLINE/CIRCLE/ARC/ELLIPSE/SPLINE 等
+    圖元統一攤平成折線，INSERT（圖塊）遞迴展開，POINT 另收集。
+    回傳 {"polys": [[(x,y),...],...], "points": [(x,y),...]}。需要 ezdxf 套件。"""
+    import ezdxf                      # noqa: PLC0415（缺套件時由呼叫端提示）
+    from ezdxf import path as ezpath  # noqa: PLC0415
+    doc = ezdxf.readfile(path)
+    msp = doc.modelspace()
+    polys, points = [], []
+
+    def handle(e, depth=0):
+        if depth > 4:
+            return
+        t = e.dxftype()
+        if t == "INSERT":
+            try:
+                for v in e.virtual_entities():
+                    handle(v, depth + 1)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if t == "POINT":
+            loc = e.dxf.location
+            points.append((float(loc.x), float(loc.y)))
+            return
+        try:
+            p = ezpath.make_path(e)
+            pts = [(float(v.x), float(v.y)) for v in p.flattening(0.05)]
+            if len(pts) >= 2:
+                polys.append(pts)
+        except Exception:  # noqa: BLE001
+            pass
+
+    for e in msp:
+        handle(e)
+    return {"polys": polys, "points": points}
+
+
+def parse_cal_file(path):
+    """解析 Aerotech A3200 2D 校正檔（.CAL）。
+    結構：註解(')＋兩行 :START2D 表頭＋每列「ncols×3 個值 ;Row #n」＋:END。
+    回傳 {"grid": (nrows,ncols,3) ndarray（單位依 CORUNIT，通常 µm）,
+          "sdr","sdc","offr","offc","header": 原始表頭行清單}"""
+    with open(path, "rb") as _fh:
+        rawb = _fh.read()
+    crlf = b"\r\n" in rawb            # 換行樣式需從二進位判斷（文字模式會被轉掉）
+    raw = rawb.decode("ascii", errors="replace")
+    lines = raw.splitlines()
+    header, data, data_idx = [], [], []
+    sdr = sdc = 1.0
+    offr = offc = 0.0
+    ncols = None
+    in_d = False
+    for li, ln in enumerate(lines):
+        s = ln.split(";")[0].strip()      # 去掉 ;Row #n 類註解
+        if s.startswith(":START2D"):
+            header.append(ln)
+            toks = s.split()
+            if "=" not in s and len(toks) >= 8:
+                sdr = float(toks[5])
+                sdc = float(toks[6])
+                ncols = int(float(toks[7]))
+            else:
+                for t in toks[1:]:
+                    if t.startswith("OFFSETROW="):
+                        offr = float(t.split("=")[1])
+                    elif t.startswith("OFFSETCOL="):
+                        offc = float(t.split("=")[1])
+            in_d = True
+            continue
+        if s.startswith(":END"):
+            break
+        if not s or s.startswith("'"):
+            if not in_d:
+                header.append(ln)
+            continue
+        if in_d:
+            data.append([float(t) for t in s.split()])
+            data_idx.append(li)
+    if not data:
+        raise ValueError("找不到補償數值資料（:START2D 之後沒有數字列）")
+    import numpy as _np
+    arr = _np.array(data, float)
+    if ncols is None or arr.shape[1] != ncols * 3:
+        ncols = arr.shape[1] // 3
+    grid = arr.reshape(arr.shape[0], ncols, 3)
+    return {"grid": grid, "sdr": sdr, "sdc": sdc,
+            "offr": offr, "offc": offc, "header": header,
+            "lines": lines, "data_idx": data_idx, "crlf": crlf}
+
+
 def nc_operation_order(path):
     """回傳 .nc 內 Operation 區段的實際編號（依出現順序，例如 [74,75,76,77]）。"""
     txt = open(path, encoding="utf-8", errors="replace").read()
@@ -1680,15 +1771,35 @@ class MeasTab(QtWidgets.QWidget):
                  ("Y中心", "Y中心座標(量測值-CAD值)", "diff", 0, 6),
                  ("間距", "間距(量測值)", "abs", 1, 0),
                  ("高度", "高度(量測值)", "abs", 1, 6)]
+
+        def _fmt(v):
+            s = f"{v:.4f}".rstrip("0").rstrip(".")
+            return s if s and s != "-" else "0"
+
+        def _defaults(lab, mode):
+            """載入時的預設門檻：X/Y中心 ±0.0025；
+            間距/高度 依各自 CAD值（取中位數）＋0.002／−0.0005。"""
+            if mode == "diff":
+                return "0.0025", "-0.0025"
+            cadcol = "間距(CAD值)" if lab == "間距" else "高度(CAD值)"
+            cad = float("nan")
+            if cadcol in self.mdf.columns:
+                cad = pd.to_numeric(self.mdf[cadcol],
+                                    errors="coerce").median()
+            if pd.isna(cad):
+                return "0", "0"
+            return _fmt(cad + 0.002), _fmt(cad - 0.0005)
+
         for lab, col, mode, r, c in items:
+            dup, dlo = _defaults(lab, mode)
             sg.addWidget(QtWidgets.QLabel(lab + "："), r, c)
             sg.addWidget(QtWidgets.QLabel("上限"), r, c + 1)
-            up = QtWidgets.QLineEdit("0")
+            up = QtWidgets.QLineEdit(dup)
             up.setFixedWidth(70)
             up.setToolTip(f"{lab} 上限：超過則標紅")
             sg.addWidget(up, r, c + 2)
             sg.addWidget(QtWidgets.QLabel("下限"), r, c + 3)
-            lo = QtWidgets.QLineEdit("0")
+            lo = QtWidgets.QLineEdit(dlo)
             lo.setFixedWidth(70)
             lo.setToolTip(f"{lab} 下限：低於則標紅")
             sg.addWidget(lo, r, c + 4)
@@ -1717,6 +1828,11 @@ class MeasTab(QtWidgets.QWidget):
         self.bov.setMinimumHeight(52)
         self.bov.clicked.connect(lambda: app.show_overlay(self))
         btn_row.addWidget(self.bov, 1)
+        bdx = QtWidgets.QPushButton("🧭 超規疊到 DXF 方格")
+        bdx.setStyleSheet(big_btn)
+        bdx.setMinimumHeight(52)
+        bdx.clicked.connect(lambda: app.overlay_meas_on_dxf(self))
+        btn_row.addWidget(bdx, 1)
         rv.addLayout(btn_row)
 
         # 分面板錨點引導：每個面板各設一個錨點後，才能產生疊合圖
@@ -2079,6 +2195,535 @@ class NCTab(QtWidgets.QWidget):
         self.plot.autoRange()
 
 
+class CalPanel(QtWidgets.QWidget):
+    """補償檔（.CAL）子分頁：同樣的 99×99 方格；點格子 → 右側顯示該格的
+    X/Y 補償值（µm），並可輸入增減量暫存，最後匯出修改後的 .CAL。"""
+
+    def __init__(self, cal, fname=""):
+        super().__init__()
+        self.cal = cal
+        self.fname = fname
+        self.deltas = {}           # {(row,col): (dx,dy)} 暫存增減（µm）
+        self.sel_cells = []        # 已選取格 [(row,col),...]
+        self.sel_rect = None       # (ix0, iy0, ix1, iy1) 0-based 格範圍
+        self._anchor = None        # Shift 範圍選取起點 (ixc, iyc)
+        g = cal["grid"]
+        self.nrows, self.ncols = g.shape[0], g.shape[1]
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+
+        # ---- 左：方格 ----
+        left = QtWidgets.QVBoxLayout()
+        bar = QtWidgets.QHBoxLayout()
+        rb = QtWidgets.QPushButton("⟲ 重置")
+        bar.addWidget(rb)
+        head = QtWidgets.QLabel(
+            f"<b>補償檔：{fname}</b>　{self.ncols}×{self.nrows} 格、"
+            "間距 1mm；點任一方格查看／增減該格補償值（單位 µm＝1/1000mm）。")
+        head.setWordWrap(True)
+        bar.addWidget(head, 1)
+        left.addLayout(bar)
+        self.plot = pg.PlotWidget()
+        self.plot.setAspectLocked(True)
+        self.plot.setLabel("bottom", "X (mm)")
+        self.plot.setLabel("left", "Y (mm)")
+        self.plot.setTitle(f"補償檔方格（{fname}）")
+        left.addWidget(self.plot)
+        rb.clicked.connect(lambda: self.plot.autoRange())
+        lay.addLayout(left, 1)
+
+        gx, gy = [], []
+        nx, ny = self.ncols, self.nrows
+        for i in range(nx + 1):
+            gx += [i, i, np.nan]
+            gy += [0, ny, np.nan]
+        for j in range(ny + 1):
+            gx += [0, nx, np.nan]
+            gy += [j, j, np.nan]
+        self.plot.plot(np.array(gx), np.array(gy),
+                       pen=pg.mkPen("#3a3f47", width=1), connect="finite")
+        cx, cy = nx / 2.0, ny / 2.0
+        self.plot.plot([cx - 1, cx + 1, np.nan, cx, cx],
+                       [cy, cy, np.nan, cy - 1, cy + 1],
+                       pen=pg.mkPen("#00a000", width=2), connect="finite")
+        # 原點十字軸線（綠色點線）：標示這是第一象限
+        for ang in (0, 90):
+            self.plot.addItem(pg.InfiniteLine(
+                pos=0, angle=ang,
+                pen=pg.mkPen((0, 160, 0), style=QtCore.Qt.DotLine)))
+        self.hl = self.plot.plot([], [], pen=pg.mkPen("r", width=3))
+        self.marks = pg.ScatterPlotItem(size=7, pen=None,
+                                        brush=pg.mkBrush("#ffd43b"))
+        self.plot.addItem(self.marks)
+        self.plot.scene().sigMouseClicked.connect(self._on_click)
+        self.plot.autoRange()
+
+        # ---- 右：數值 + 增減欄位 ----
+        right = QtWidgets.QVBoxLayout()
+        right.addWidget(QtWidgets.QLabel("<b>🧭 補償值</b>"))
+        self.info = QtWidgets.QLabel("點左圖任一方格…")
+        self.info.setStyleSheet(
+            "background:#23262b;border:1px solid #4a90d9;border-radius:8px;"
+            "padding:12px;font-size:14px;")
+        self.info.setMinimumWidth(230)
+        self.info.setWordWrap(True)
+        self.info.setAlignment(QtCore.Qt.AlignTop)
+        right.addWidget(self.info)
+        form = QtWidgets.QFormLayout()
+        self.dx = QtWidgets.QDoubleSpinBox()
+        self.dy = QtWidgets.QDoubleSpinBox()
+        for sb in (self.dx, self.dy):
+            sb.setRange(-1000.0, 1000.0)
+            sb.setDecimals(3)
+            sb.setSingleStep(0.1)
+            sb.setSuffix(" µm")
+        form.addRow("X 增減：", self.dx)
+        form.addRow("Y 增減：", self.dy)
+        right.addLayout(form)
+        ab = QtWidgets.QPushButton("✔ 套用增減（暫存）")
+        ab.clicked.connect(self._apply)
+        right.addWidget(ab)
+        self.mod_lbl = QtWidgets.QLabel("已修改 0 格")
+        right.addWidget(self.mod_lbl)
+        eb = QtWidgets.QPushButton("💾 匯出修改後 .CAL")
+        eb.clicked.connect(self._export)
+        right.addWidget(eb)
+        note = QtWidgets.QLabel(
+            "<b>📌 備註</b><br>"
+            "補償檔皆以出射面量測結果為準，"
+            "因X方向差一個負號，Y方向則是同號")
+        note.setWordWrap(True)
+        note.setStyleSheet(
+            "background:#2e2a1f;border:1px solid #d0a020;border-radius:8px;"
+            "padding:10px;color:#e6c96a;")
+        right.addWidget(note)
+        right.addStretch(1)
+        lay.addLayout(right)
+
+    def show_ref_cells(self, cells, src=""):
+        """橙色虛線框標示「量測超規落點格」（由 DXF 方格頁疊合而來）。"""
+        for it in getattr(self, "_ref_items", []):
+            self.plot.removeItem(it)
+        self._ref_items = []
+        xs, ys = [], []
+        for (i, j) in cells:
+            xs += [i, i + 1, i + 1, i, i, np.nan]
+            ys += [j, j, j + 1, j + 1, j, np.nan]
+        if xs:
+            it = self.plot.plot(
+                np.array(xs), np.array(ys),
+                pen=pg.mkPen("#ff8c42", width=2,
+                             style=QtCore.Qt.DashLine),
+                connect="finite")
+            self._ref_items.append(it)
+            self.mod_lbl.setText(
+                f"已修改 {len(self.deltas)} 格（黃點）；"
+                f"🟠 虛線框＝量測超規落點格（{src}，{len(cells)} 格）")
+
+    # 方格座標(第一象限, iy 由下往上) ←→ CAL 列/行
+    # 規則（依機台定義）：資料第 1 列第 1 個值＝方格最左下角，
+    # 同一列往右排到第 99 個；下一列在上一列的正上方，依此類推。
+    def _cell_to_rc(self, ixc, iyc):
+        return iyc, ixc
+
+    def _rc_to_cell(self, row, col):
+        return col, row
+
+    def _on_click(self, ev):
+        vb = self.plot.getViewBox()
+        p = vb.mapSceneToView(ev.scenePos())
+        x, y = p.x(), p.y()
+        if not (0 <= x < self.ncols and 0 <= y < self.nrows):
+            return
+        ixc, iyc = int(x), int(y)
+        shift = bool(QtWidgets.QApplication.keyboardModifiers()
+                     & QtCore.Qt.ShiftModifier)
+        if shift and self._anchor is not None:
+            ax, ay = self._anchor
+            self._set_selection(min(ax, ixc), min(ay, iyc),
+                                max(ax, ixc), max(ay, iyc))
+        else:
+            self._anchor = (ixc, iyc)
+            self._set_selection(ixc, iyc, ixc, iyc)
+
+    def select_range(self, ix0, iy0, ix1, iy1):
+        """由外部（DXF 方格頁）跳轉選取：0-based 格範圍（含端點）。"""
+        self._anchor = (ix0, iy0)
+        self._set_selection(min(ix0, ix1), min(iy0, iy1),
+                            max(ix0, ix1), max(iy0, iy1))
+
+    def _set_selection(self, ix0, iy0, ix1, iy1):
+        ix0 = max(0, min(ix0, self.ncols - 1))
+        ix1 = max(0, min(ix1, self.ncols - 1))
+        iy0 = max(0, min(iy0, self.nrows - 1))
+        iy1 = max(0, min(iy1, self.nrows - 1))
+        self.sel_rect = (ix0, iy0, ix1, iy1)
+        self.sel_cells = [self._cell_to_rc(i, j)
+                          for i in range(ix0, ix1 + 1)
+                          for j in range(iy0, iy1 + 1)]
+        self.hl.setData([ix0, ix1 + 1, ix1 + 1, ix0, ix0],
+                        [iy0, iy0, iy1 + 1, iy1 + 1, iy0])
+        d = self.deltas.get(self.sel_cells[0], (0.0, 0.0))
+        self.dx.setValue(d[0])
+        self.dy.setValue(d[1])
+        self._show_info()
+
+    def _show_info(self):
+        if not self.sel_cells:
+            return
+        ix0, iy0, ix1, iy1 = self.sel_rect
+        g = self.cal["grid"]
+        if len(self.sel_cells) == 1:
+            row, col = self.sel_cells[0]
+            v = g[row, col]
+            mx = self.cal["offc"] + col * self.cal["sdc"]
+            my = self.cal["offr"] + row * self.cal["sdr"]
+            d = self.deltas.get((row, col))
+            txt = (f"X：第 <b>{ix0 + 1}</b> 格　Y：第 <b>{iy0 + 1}</b> 格<br>"
+                   f"<span style='color:#9aa0a8'>CAL 第 {row + 1} 列、"
+                   f"第 {col + 1} 行；機台座標 X={mx:.3f}、"
+                   f"Y={my:.3f}<br>按住 Shift 點另一格＝矩形範圍選取"
+                   f"</span><br><br>"
+                   f"X 補償：<b>{v[0]:.3f}</b> µm<br>"
+                   f"Y 補償：<b>{v[1]:.3f}</b> µm")
+            if d is not None:
+                txt += (f"<br><br><span style='color:#ffd43b'>暫存增減："
+                        f"X {d[0]:+.3f}、Y {d[1]:+.3f} µm<br>"
+                        f"修改後：X <b>{v[0] + d[0]:.3f}</b>、"
+                        f"Y <b>{v[1] + d[1]:.3f}</b> µm</span>")
+        else:
+            vals = np.array([g[r, c, :2] for (r, c) in self.sel_cells])
+            nmod = sum(1 for rc in self.sel_cells if rc in self.deltas)
+            txt = (f"範圍選取：X 第 <b>{ix0 + 1}~{ix1 + 1}</b> 格、"
+                   f"Y 第 <b>{iy0 + 1}~{iy1 + 1}</b> 格"
+                   f"（共 <b>{len(self.sel_cells)}</b> 格）<br><br>"
+                   f"X 補償 {vals[:, 0].min():.3f} ~ "
+                   f"{vals[:, 0].max():.3f} µm<br>"
+                   f"Y 補償 {vals[:, 1].min():.3f} ~ "
+                   f"{vals[:, 1].max():.3f} µm<br><br>"
+                   "下方輸入的增減會<b>套用到範圍內全部格位</b>"
+                   "（整體偏移）。")
+            if nmod:
+                txt += (f"<br><span style='color:#ffd43b'>範圍內已有 "
+                        f"{nmod} 格帶暫存增減（會被覆蓋）</span>")
+        self.info.setText(txt)
+
+    def _apply(self):
+        if not self.sel_cells:
+            QtWidgets.QMessageBox.information(
+                self, "套用增減",
+                "請先在左圖點選一個方格（按住 Shift 可做範圍選取）。")
+            return
+        dx, dy = self.dx.value(), self.dy.value()
+        for rc in self.sel_cells:
+            if dx == 0.0 and dy == 0.0:
+                self.deltas.pop(rc, None)
+            else:
+                self.deltas[rc] = (dx, dy)
+        self._refresh_marks()
+        self._show_info()
+
+    def _refresh_marks(self):
+        xs, ys = [], []
+        for (row, col) in self.deltas:
+            ixc, iyc = self._rc_to_cell(row, col)
+            xs.append(ixc + 0.5)
+            ys.append(iyc + 0.5)
+        self.marks.setData(x=xs, y=ys)
+        self.mod_lbl.setText(f"已修改 {len(self.deltas)} 格（黃點標示）")
+
+    def _export(self):
+        base = re.sub(r"\.cal$", "", self.fname, flags=re.I) + "_edited.CAL"
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "匯出修改後 .CAL", base, "CAL (*.CAL *.cal)")
+        if not p:
+            return
+        # 保留原檔每一行原樣（含表頭、;Row 註解、:END、檔尾空行、欄寬對齊），
+        # 只就地替換有修改的數值，欄位起始位置盡量維持原樣。
+        g = self.cal["grid"]
+        lines = list(self.cal["lines"])
+        data_idx = self.cal["data_idx"]
+
+        def fmt(v):
+            if abs(v - round(v, 1)) < 5e-7:
+                s = f"{v:.1f}"                 # 原檔慣用 1 位小數
+            else:
+                s = f"{v:.3f}".rstrip("0")
+                if s.endswith("."):
+                    s += "0"
+            return "0.0" if s == "-0.0" else s
+
+        rows = {}
+        for (r, c), (dx, dy) in self.deltas.items():
+            rows.setdefault(r, []).append((c, dx, dy))
+        for r, mods in rows.items():
+            li = data_idx[r]
+            line = lines[li]
+            cut = line.find(";")
+            body, tail = ((line, "") if cut < 0
+                          else (line[:cut], line[cut:]))
+            toks = [(m.group(0), m.start())
+                    for m in re.finditer(r"\S+", body)]
+            newvals = {}
+            for c, dx, dy in mods:
+                if dx:
+                    newvals[3 * c] = fmt(g[r, c, 0] + dx)
+                if dy:
+                    newvals[3 * c + 1] = fmt(g[r, c, 1] + dy)
+            out = ""
+            for k, (t, s0) in enumerate(toks):
+                nt = newvals.get(k, t)
+                pad = s0 - len(out)
+                if out:
+                    pad = max(pad, 1)       # token 之間至少一個空白
+                out += " " * max(pad, 0) + nt
+            if tail:
+                out += " " * max(cut - len(out), 1) + tail
+            lines[li] = out
+        nl = "\r\n" if self.cal.get("crlf") else "\n"
+        try:
+            with open(p, "w", encoding="ascii", newline="") as fh:
+                fh.write(nl.join(lines) + nl)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "匯出失敗", str(e))
+            return
+        QtWidgets.QMessageBox.information(
+            self, "匯出完成",
+            f"已匯出：{os.path.basename(p)}\n"
+            f"套用了 {len(self.deltas)} 格的增減；"
+            "其餘內容與原檔逐字相同。")
+
+
+class DXFTab(QtWidgets.QWidget):
+    """DXF 分頁：固定第一象限 99×99、間距 1mm 方格；DXF 圖形中心
+    自動鎖定到方格正中心 (49.5, 49.5)。點任一方格 → 右側顯示第幾個 X/Y。"""
+
+    GRID_N = 99   # 99×99 格、每格 1mm，涵蓋 0~99mm
+
+    def __init__(self, geo, fname=""):
+        super().__init__()
+        self.fname = fname
+        self.cal_panel = None      # 載入補償檔後指向 CalPanel
+        self.sel_a = None          # 選取起點格 (ix, iy) 0-based
+        self.sel_b = None          # Shift 範圍選取終點格
+        n = self.GRID_N
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        self.sub = QtWidgets.QTabWidget()
+        outer.addWidget(self.sub)
+        view = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(view)
+        lay.setContentsMargins(8, 6, 8, 6)
+        self.sub.addTab(view, "📏 DXF 方格")
+
+        # ---- 左：繪圖 ----
+        left = QtWidgets.QVBoxLayout()
+        bar = QtWidgets.QHBoxLayout()
+        rb = QtWidgets.QPushButton("⟲ 重置")
+        bar.addWidget(rb)
+        cb = QtWidgets.QPushButton("📂 載入補償檔 (.CAL)")
+        cb.clicked.connect(self._load_cal)
+        bar.addWidget(cb)
+        head = QtWidgets.QLabel(
+            f"<b>檔案：{fname}</b>　方格：第一象限 {n}×{n} 格、間距 1mm；"
+            "DXF 中心已鎖定於方格正中心。點任一方格可查看格位。")
+        head.setWordWrap(True)
+        bar.addWidget(head, 1)
+        left.addLayout(bar)
+
+        self.plot = pg.PlotWidget()
+        self.plot.setAspectLocked(True)
+        self.plot.setLabel("bottom", "X (mm)")
+        self.plot.setLabel("left", "Y (mm)")
+        self.plot.setTitle(f"DXF ＋ {n}×{n} 方格（{fname}）")
+        left.addWidget(self.plot)
+        rb.clicked.connect(lambda: self.plot.autoRange())
+        lay.addLayout(left, 1)
+
+        # ---- 右：格位資訊 ----
+        right = QtWidgets.QVBoxLayout()
+        t = QtWidgets.QLabel("<b>🔍 方格格位</b>")
+        right.addWidget(t)
+        self.info = QtWidgets.QLabel("點左圖任一方格…<br>"
+                                     "<span style='color:#9aa0a8'>按住 Shift "
+                                     "點另一格＝矩形範圍選取</span>")
+        self.info.setStyleSheet(
+            "background:#23262b;border:1px solid #4a90d9;border-radius:8px;"
+            "padding:14px;font-size:16px;")
+        self.info.setMinimumWidth(190)
+        self.info.setWordWrap(True)
+        self.info.setAlignment(QtCore.Qt.AlignTop)
+        right.addWidget(self.info)
+        self.goto_btn = QtWidgets.QPushButton("➡ 移至補償檔對應格位")
+        self.goto_btn.setEnabled(False)
+        self.goto_btn.setToolTip("需先載入補償檔（.CAL）並選取格位")
+        self.goto_btn.clicked.connect(self._goto_cal)
+        right.addWidget(self.goto_btn)
+        right.addStretch(1)
+        lay.addLayout(right)
+
+        # ---- 方格（NaN 分隔一次畫完）----
+        gx, gy = [], []
+        for i in range(n + 1):
+            gx += [i, i, np.nan]
+            gy += [0, n, np.nan]
+            gx += [0, n, np.nan]
+            gy += [i, i, np.nan]
+        self.plot.plot(np.array(gx), np.array(gy),
+                       pen=pg.mkPen("#3a3f47", width=1), connect="finite")
+        # 方格中心十字
+        cx = cy = n / 2.0
+        self.plot.plot([cx - 1, cx + 1, np.nan, cx, cx],
+                       [cy, cy, np.nan, cy - 1, cy + 1],
+                       pen=pg.mkPen("#00a000", width=2), connect="finite")
+        # 原點十字軸線（綠色點線）：標示這是第一象限
+        for ang in (0, 90):
+            self.plot.addItem(pg.InfiniteLine(
+                pos=0, angle=ang,
+                pen=pg.mkPen((0, 160, 0), style=QtCore.Qt.DotLine)))
+
+        # ---- DXF 幾何：平移使其中心 = 方格中心 ----
+        polys = geo.get("polys", [])
+        pts = geo.get("points", [])
+        allx = [p[0] for pl in polys for p in pl] + [p[0] for p in pts]
+        ally = [p[1] for pl in polys for p in pl] + [p[1] for p in pts]
+        self.gpts = (None, None)   # DXF 全部頂點（方格座標，供量測對齊）
+        self.meas_cells = []       # 量測超規落點格
+        self._meas_items = []      # 疊合圖項目（可重畫）
+        if allx:
+            dx = cx - (min(allx) + max(allx)) / 2.0
+            dy = cy - (min(ally) + max(ally)) / 2.0
+            xs, ys = [], []
+            for pl in polys:
+                xs += [p[0] + dx for p in pl] + [np.nan]
+                ys += [p[1] + dy for p in pl] + [np.nan]
+            if xs:
+                self.plot.plot(np.array(xs), np.array(ys),
+                               pen=pg.mkPen("#35b8ff", width=2),
+                               connect="finite")
+            if pts:
+                sp = pg.ScatterPlotItem(
+                    x=[p[0] + dx for p in pts], y=[p[1] + dy for p in pts],
+                    size=4, pen=None, brush=pg.mkBrush("#35b8ff"))
+                self.plot.addItem(sp)
+            self.gpts = (
+                np.array([p[0] + dx for pl in polys for p in pl]
+                         + [p[0] + dx for p in pts], float),
+                np.array([p[1] + dy for pl in polys for p in pl]
+                         + [p[1] + dy for p in pts], float))
+
+        # ---- 點選方格 → 紅框 + 顯示第幾個 X/Y ----
+        self.hl = self.plot.plot([], [], pen=pg.mkPen("r", width=3))
+        self.plot.scene().sigMouseClicked.connect(self._on_click)
+        self.plot.autoRange()
+
+    def show_meas_overlay(self, px, py, cells, src=""):
+        """把量測超規點（已轉成方格座標）疊上來：紅點＋橙框標示落點格。"""
+        for it in self._meas_items:
+            self.plot.removeItem(it)
+        self._meas_items = []
+        self.meas_cells = sorted(cells)
+        xs, ys = [], []
+        for (i, j) in self.meas_cells:
+            xs += [i, i + 1, i + 1, i, i, np.nan]
+            ys += [j, j, j + 1, j + 1, j, np.nan]
+        if xs:
+            it = self.plot.plot(np.array(xs), np.array(ys),
+                                pen=pg.mkPen("#ff8c42", width=2),
+                                connect="finite")
+            self._meas_items.append(it)
+        sp = pg.ScatterPlotItem(x=list(px), y=list(py), size=6, pen=None,
+                                brush=pg.mkBrush("r"))
+        self.plot.addItem(sp)
+        self._meas_items.append(sp)
+        cl = "、".join(f"X{i + 1}/Y{j + 1}" for (i, j) in self.meas_cells[:24])
+        more = "" if len(self.meas_cells) <= 24 else \
+            f"<br>…共 {len(self.meas_cells)} 格"
+        self.info.setText(
+            f"🔴 超規疊合（{src}）<br>共 {len(px)} 點，"
+            f"落在 <b>{len(self.meas_cells)}</b> 格：<br>"
+            f"<span style='color:#ff8c42'>{cl}{more}</span>")
+        if self.cal_panel is not None:
+            self.cal_panel.show_ref_cells(self.meas_cells, src)
+
+    def _on_click(self, ev):
+        vb = self.plot.getViewBox()
+        p = vb.mapSceneToView(ev.scenePos())
+        x, y = p.x(), p.y()
+        n = self.GRID_N
+        if not (0 <= x < n and 0 <= y < n):
+            return
+        ix, iy = int(x), int(y)
+        shift = bool(QtWidgets.QApplication.keyboardModifiers()
+                     & QtCore.Qt.ShiftModifier)
+        if shift and self.sel_a is not None:
+            self.sel_b = (ix, iy)        # Shift＋點＝矩形範圍選取
+        else:
+            self.sel_a = (ix, iy)
+            self.sel_b = None
+        (ix0, iy0), (ix1, iy1) = self._sel_rect()
+        self.hl.setData([ix0, ix1 + 1, ix1 + 1, ix0, ix0],
+                        [iy0, iy0, iy1 + 1, iy1 + 1, iy0])
+        if self.sel_b is None:
+            self.info.setText(
+                f"X：第 <b>{ix0 + 1}</b> 格<br>Y：第 <b>{iy0 + 1}</b> 格"
+                f"<br><br><span style='color:#9aa0a8'>範圍 X {ix0}~{ix0 + 1}"
+                f" mm、Y {iy0}~{iy0 + 1} mm<br>"
+                "按住 Shift 點另一格＝矩形範圍選取</span>")
+        else:
+            nx_, ny_ = ix1 - ix0 + 1, iy1 - iy0 + 1
+            self.info.setText(
+                f"範圍選取：<br>X 第 <b>{ix0 + 1}~{ix1 + 1}</b> 格<br>"
+                f"Y 第 <b>{iy0 + 1}~{iy1 + 1}</b> 格<br>"
+                f"（{nx_}×{ny_}＝共 <b>{nx_ * ny_}</b> 格）")
+        self._update_goto()
+
+    def _sel_rect(self):
+        ax, ay = self.sel_a
+        bx, by = self.sel_b if self.sel_b is not None else self.sel_a
+        return (min(ax, bx), min(ay, by)), (max(ax, bx), max(ay, by))
+
+    def _update_goto(self):
+        ok = self.sel_a is not None and self.cal_panel is not None
+        self.goto_btn.setEnabled(ok)
+        self.goto_btn.setToolTip(
+            "" if ok else "需先載入補償檔（.CAL）並選取格位")
+
+    def _goto_cal(self):
+        """跳到補償檔子分頁，並把目前選取的格（或矩形範圍）同步選起來。"""
+        if self.cal_panel is None or self.sel_a is None:
+            return
+        (ix0, iy0), (ix1, iy1) = self._sel_rect()
+        self.cal_panel.select_range(ix0, iy0, ix1, iy1)
+        self.sub.setCurrentWidget(self.cal_panel)
+
+    def _load_cal(self):
+        """載入補償檔（.CAL）→ 在本 DXF 分頁底下新增「補償檔」子分頁。"""
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "選擇補償檔", "", "補償檔 (*.CAL *.cal);;所有檔案 (*)")
+        if not p:
+            return
+        try:
+            cal = parse_cal_file(p)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, "補償檔載入失敗",
+                f"{os.path.basename(p)}\n\n{e}\n\n"
+                "請確認是 Aerotech 2D 校正檔（含 :START2D 表頭與數值列）。")
+            return
+        # 移除舊的補償子分頁（同一時間只留一個）
+        for i in range(self.sub.count() - 1, 0, -1):
+            if self.sub.tabText(i).startswith("🧭"):
+                self.sub.removeTab(i)
+        self.cal_panel = CalPanel(cal, os.path.basename(p))
+        self.sub.addTab(self.cal_panel, "🧭 補償檔")
+        self.sub.setCurrentWidget(self.cal_panel)
+        self._update_goto()
+        if self.meas_cells:   # 已有量測超規疊合 → 同步標示到補償檔頁
+            self.cal_panel.show_ref_cells(self.meas_cells, "量測超規")
+
+
 class LazyTab(QtWidgets.QWidget):
     def __init__(self, builder):
         super().__init__()
@@ -2116,12 +2761,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._drill_loaded = False   # 是否已載入 DrillDataSet（依序隱藏才顯示）
 
         self.nc_files = []           # list of (檔名, segs)：NC Operation 路徑分頁
+        self.dxf_files = []          # list of (檔名, geo)：DXF 方格對位分頁
 
         tb = self.addToolBar("main")
         tb.addAction("📁 上傳座標 CSV（可多選）", self.load_files)
         tb.addAction("📑 上傳 DrillDataSet（排序）", self.load_drill)
         tb.addAction("📐 上傳量測原始檔", self.load_meas)
         tb.addAction("📄 上傳 NC 檔", self.load_nc)
+        tb.addAction("📏 載入 DXF 檔", self.load_dxf)
         # 伸縮空隔：把錨點/清除類按鈕推到工具列最右邊（與上傳類分開）
         _sp = QtWidgets.QWidget()
         _sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
@@ -2228,7 +2875,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.rebuild()
         elif title.startswith("📄 "):
             name = title[2:]
-            self.nc_files = [(n, s) for n, s in self.nc_files if n != name]
+            self.nc_files = [t for t in self.nc_files if t[0] != name]
+            self.rebuild()
+        elif title.startswith("📏 "):
+            name = title[2:]
+            self.dxf_files = [t for t in self.dxf_files if t[0] != name]
             self.rebuild()
         elif title == "🟥 疊合圖":
             self._remove_page(page)
@@ -2399,10 +3050,53 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
+    def load_dxf(self):
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "選擇 DXF 檔（可多選）", "", "DXF (*.dxf);;所有檔案 (*)")
+        if not paths:
+            return
+        errs = []
+        last = None
+        for p in paths:
+            name = os.path.basename(p)
+            try:
+                geo = parse_dxf_file(p)
+            except ImportError:
+                self._warn("缺少 ezdxf 套件",
+                           "讀取 DXF 需要 ezdxf 套件。\n\n"
+                           "請關閉程式後重新執行 start_desktop.bat，"
+                           "會自動安裝；或手動執行：pip install ezdxf")
+                return
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"• {name}\n    解析失敗：{e}")
+                continue
+            if not geo["polys"] and not geo["points"]:
+                errs.append(f"• {name}\n    檔案裡找不到可繪製的圖元"
+                            "（LINE/POLYLINE/CIRCLE/ARC/POINT…）。")
+                continue
+            self.dxf_files = [t for t in self.dxf_files if t[0] != name]
+            self.dxf_files.append((name, geo))
+            last = name
+        self.rebuild()
+        if errs:
+            self._warn("DXF 檔載入失敗",
+                       "以下檔案無法載入：\n\n" + "\n".join(errs))
+        # 自動切換到最新載入的 DXF 分頁
+        try:
+            for page, btn in self._page_btn.items():
+                if btn.text() == "📏 " + last:
+                    self._select(page)
+                    QtCore.QTimer.singleShot(
+                        0, lambda b=btn: self.sel.ensureWidgetVisible(b))
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
     def clear_all(self):
         self.datasets = []
         self.meas_files = []
         self.nc_files = []
+        self.dxf_files = []
         self._drill_loaded = False
         self.rebuild()
 
@@ -2636,6 +3330,114 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.showMessage(
             f"{region} 第 {idx} 個孔 → 矩形 {rid}（量測分頁已鎖定）")
 
+    def overlay_meas_on_dxf(self, meastab):
+        """把量測的超規紅點疊到 DXF 方格頁：
+        自動搜尋 8 個方向（旋轉 0/90/180/270° × 是否鏡像，以面板外框
+        配對打分），整體中心對齊 DXF 中心後，標示超規點落在哪幾格。"""
+        if not self.dxf_files:
+            self._warn("超規疊到 DXF 方格",
+                       "請先用工具列「📏 載入 DXF 檔」載入 DXF。")
+            return
+        mx, my = meastab.xv, meastab.yv
+        okm = np.isfinite(mx) & np.isfinite(my)
+        over = meastab.over & okm
+        if not bool(over.any()):
+            self._warn("超規疊到 DXF 方格",
+                       "目前沒有超規紅點——請先設定上下限並按「套用標紅」。")
+            return
+        names = [t[0] for t in self.dxf_files]
+        name = names[0]
+        if len(names) > 1:
+            name, okd = QtWidgets.QInputDialog.getItem(
+                self, "選擇 DXF", "要疊到哪個 DXF 分頁？", names, 0, False)
+            if not okd:
+                return
+        page = next((pg_ for pg_, b in self._page_btn.items()
+                     if b.text() == "📏 " + name), None)
+        if page is None:
+            return
+        dxftab = page.build() if isinstance(page, LazyTab) else page
+        gx, gy = dxftab.gpts
+        if gx is None or not len(gx):
+            self._warn("超規疊到 DXF 方格", "此 DXF 沒有可對齊的圖元。")
+            return
+        ax, ay = mx[okm], my[okm]
+        mcx = (ax.min() + ax.max()) / 2.0
+        mcy = (ay.min() + ay.max()) / 2.0
+        mblocks = _cluster_blocks(ax, ay)
+        dall = _cluster_blocks(gx, gy)
+        if not mblocks or not dall:
+            self._warn("超規疊到 DXF 方格", "無法辨識面板區塊。")
+            return
+        # 平移基準：只用「面板」區塊中心（濾掉基準圓等小圖塊，避免拉偏）
+        amax = max((b["xhi"] - b["xlo"]) * (b["yhi"] - b["ylo"])
+                   for b in dall)
+        dblocks = [b for b in dall
+                   if (b["xhi"] - b["xlo"]) * (b["yhi"] - b["ylo"])
+                   >= 0.3 * amax]
+        dcx = float(np.mean([(b["xlo"] + b["xhi"]) / 2 for b in dblocks]))
+        dcy = float(np.mean([(b["ylo"] + b["yhi"]) / 2 for b in dblocks]))
+        mcen = np.array([[(b["xlo"] + b["xhi"]) / 2,
+                          (b["ylo"] + b["yhi"]) / 2] for b in mblocks])
+        # 方向評分：DXF 面板輪廓頂點被量測點覆蓋的比例
+        # （面板邊緣的小特徵只有方向正確才蓋得住 → 可分辨鏡像/180°）
+        dpx = np.concatenate([b["px"] for b in dblocks])
+        dpy = np.concatenate([b["py"] for b in dblocks])
+
+        def orient_xy(xs, ys, rot, mir):
+            X = (np.asarray(xs, float) - mcx) * (-1.0 if mir else 1.0)
+            Y = np.asarray(ys, float) - mcy
+            for _ in range(rot // 90):
+                X, Y = -Y, X
+            return X, Y
+
+        cell = 0.25
+        sub = np.linspace(0, len(ax) - 1, min(len(ax), 8000)).astype(int)
+        best = (-1.0, 0, False, 0.0, 0.0)
+        for rot in (0, 90, 180, 270):
+            for mir in (False, True):
+                Xc, Yc = orient_xy(mcen[:, 0], mcen[:, 1], rot, mir)
+                tx = dcx - float(np.mean(Xc))
+                ty = dcy - float(np.mean(Yc))
+                X, Y = orient_xy(ax[sub], ay[sub], rot, mir)
+                X = X + tx
+                Y = Y + ty
+                x0, y0 = X.min() - cell, Y.min() - cell
+                nx = int((X.max() - x0) / cell) + 3
+                ny2 = int((Y.max() - y0) / cell) + 3
+                occ = np.zeros((nx, ny2), bool)
+                occ[((X - x0) / cell).astype(int),
+                    ((Y - y0) / cell).astype(int)] = True
+                jx = ((dpx - x0) / cell).astype(int)
+                jy = ((dpy - y0) / cell).astype(int)
+                m = (jx >= 1) & (jx < nx - 1) & (jy >= 1) & (jy < ny2 - 1)
+                hit = np.zeros(int(m.sum()), bool)
+                jxm, jym = jx[m], jy[m]
+                for ddx in (-1, 0, 1):
+                    for ddy in (-1, 0, 1):
+                        hit |= occ[jxm + ddx, jym + ddy]
+                score = float(hit.sum()) / max(len(jx), 1)
+                if score > best[0]:
+                    best = (score, rot, mir, tx, ty)
+        score, rot, mir, tx, ty = best
+        px, py = orient_xy(mx[over], my[over], rot, mir)
+        px = px + tx
+        py = py + ty
+        n = dxftab.GRID_N
+        cells = {(int(x), int(y)) for x, y in zip(px, py)
+                 if 0 <= x < n and 0 <= y < n}
+        dxftab.show_meas_overlay(px, py, cells, meastab.fname)
+        self._select(page)
+        msg = (f"超規疊合完成：自動方向＝旋轉 {rot}°"
+               f"{'＋鏡像' if mir else ''}（輪廓覆蓋率 {score * 100:.0f}%）；"
+               f"{int(over.sum())} 點 → {len(cells)} 格"
+               "（補償檔頁同步以橙色虛線框標示）")
+        self.status.showMessage(msg)
+        if score < 0.5:
+            self._warn("疊合方向可能不準",
+                       f"自動對齊的輪廓覆蓋率僅 {score * 100:.0f}%，"
+                       "方向判斷可能不可靠，請目視確認紅點位置是否合理。")
+
     def rebuild(self):
         self._clear_pages()
         self._combined_lazy = None
@@ -2659,71 +3461,104 @@ class MainWindow(QtWidgets.QMainWindow):
             self.add_page("📄 " + fname, page)
             if first is None:
                 first = page
+        for fname, geo in self.dxf_files:
+            page = LazyTab(lambda g=geo, f=fname: DXFTab(g, f))
+            self.add_page("📏 " + fname, page)
+            if first is None:
+                first = page
         for d in self.datasets:
             self.add_page(d[0],
                           LazyTab(lambda d=d: CoordTab([d], False, self)))
         if self.stack.count() == 0:
-            hint = QtWidgets.QWidget()
-            grid = QtWidgets.QGridLayout(hint)
-            grid.setContentsMargins(28, 18, 28, 18)
-            grid.setHorizontalSpacing(40)
+            inner = QtWidgets.QWidget()
+            grid = QtWidgets.QGridLayout(inner)
+            grid.setContentsMargins(28, 14, 28, 20)
+            grid.setHorizontalSpacing(24)
             grid.setVerticalSpacing(20)
-            style = ("font-size:14px; line-height:1.7; background:#23262b;"
-                     "border:1px solid #3a3f47; border-radius:8px;")
+            style = ("font-size:14px; line-height:1.75; background:#23262b;"
+                     "border:1px solid #3a3f47; border-radius:10px;")
 
-            def cell(html):
+            def cell(title, html):
                 w = QtWidgets.QLabel(
-                    f"<div style='{style} padding:12px;'>{html}</div>")
+                    f"<div style='{style} padding:14px;'>"
+                    f"<span style='font-size:15px; color:#6ab7ff;'>"
+                    f"<b>{title}</b></span>"
+                    f"<hr style='border:none; border-top:1px solid #3a3f47;'>"
+                    f"{html}</div>")
                 w.setTextFormat(QtCore.Qt.RichText)
                 w.setWordWrap(True)
                 w.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
                 return w
 
-            tl = cell(
-                "<b>📁 上傳座標 CSV（可多選）</b><br>"
+            head = QtWidgets.QLabel(
+                "<div style='font-size:19px;'><b>📖 使用說明</b>　"
+                "<span style='font-size:13px; color:#9aa0a8;'>"
+                "依序：載入座標 → 排序 → 量測分析 → 疊合對照；"
+                "NC／DXF 為獨立檢視功能</span></div>")
+            grid.addWidget(head, 0, 0, 1, 3)
+
+            c1 = cell(
+                "📁 上傳座標 CSV（可多選）",
                 "上傳 LCH 加工 case 的微孔座標檔案，位於 ProgramObjects "
                 "資料夾內（ex：69x71_250um-aliceblue.csv）。<br><br>"
                 "合併顯示或各檔分頁檢視；點圖上的點或右側列表即可鎖定、"
                 "放大並紅圈標示，右側清單會自動展開並捲到對應列。")
-            tr = cell(
-                "<b>📑 上傳 DrillDataSet（排序）</b><br>"
+            c2 = cell(
+                "📑 上傳 DrillDataSet（排序）",
                 "DrillDataSet.csv 是 LCH 微孔加工區域的順序，"
                 "可自行排定加工順序，調換欄位即可。<br><br>"
-                "<b>📄 上傳 NC 檔（Operation 路徑）</b><br>"
-                "載入 LCH 加工 .nc 程式（可多選），依 Operation 1~4 分色"
-                "畫出加工路徑，灰虛線＝定位移動；"
-                "StartJob→AbortJob 之間視為加工"
-                "（微孔振鏡批次不在 NC 內）。")
-            bl = cell(
-                "<b>📐 上傳量測原始檔（可多選，支援 .csv 與 .xlsx）</b><br>"
-                "台超量測產出的原始檔直接載入即可，可一次選多個檔"
-                "（每個檔一個分頁）。CSV 原始檔為 UTF-16／Tab 分隔，"
+                "依檔名與載入的座標 CSV 比對排序；對不上會跳對話框說明。"
+                "載入後才會出現「依序隱藏」按鈕（依加工順序播放）。")
+            c3 = cell(
+                "📐 上傳量測原始檔（可多選，.csv／.xlsx）",
+                "台超量測產出的原始檔直接載入，可一次選多個檔"
+                "（每檔一個分頁）。CSV 原始檔為 UTF-16／Tab 分隔，"
                 "被 Excel 另存成 Big5／逗號或 .xlsx 也會自動辨識；"
                 "載入後依矩形編號排序，載入失敗會跳出對話框說明原因。<br><br>"
                 "分析頁含兩個子分頁：<b>量測中心座標分佈圖</b>（可旋轉、"
                 "鎖定放大、超規標紅）與 <b>各項分佈圖</b>（勾選欄位，"
                 "各欄用不同顏色畫在同一張圖）。")
-            br = cell(
-                "<b>🟥 產生疊合圖（把量測結果疊到座標檢視器上）</b><br>"
-                "量測資料通常分成上下兩塊面板。因為孔陣列密集又對稱，"
-                "電腦無法自己分辨正確的對位（會有整排位移的歧義），"
-                "所以要你<b>用眼睛替每個面板各指定一個「錨點」</b>：<br>"
+            c4 = cell(
+                "🟥 產生疊合圖（量測結果疊到座標檢視器）",
+                "量測資料通常分成上下兩塊面板。孔陣列密集又對稱，"
+                "電腦無法自動分辨正確對位（會有整排位移的歧義），"
+                "所以要<b>用眼睛替每個面板各指定一個「錨點」</b>：<br>"
                 "　① 在『量測中心座標分佈圖』點該面板一個矩形（角落最好）<br>"
                 "　② 切到『合併顯示』點它對應的那個孔<br>"
                 "　③ 按工具列「➕ 設面板錨點」<br>"
-                "上下兩塊各做一次；兩塊都設好後「🟥 產生疊合圖」才會解鎖。<br>"
-                "產生後系統依各面板錨點精準對齊（超規處紅點標示）；"
-                "點量測矩形，合併顯示也會鎖定對應的孔，方便對照"
-                "「矩形編號 ↔ 哪一區的哪個孔」。")
-            grid.addWidget(tl, 0, 0)
-            grid.addWidget(tr, 0, 1)
-            grid.addWidget(bl, 1, 0)
-            grid.addWidget(br, 1, 1)
-            grid.setColumnStretch(0, 1)
-            grid.setColumnStretch(1, 1)
-            grid.setRowStretch(0, 0)
-            grid.setRowStretch(1, 1)
-            self.add_page("說明", hint)
+                "上下兩塊各做一次，都設好後「產生疊合圖」才會解鎖。<br><br>"
+                "產生後依各面板錨點精準對齊（超規處紅點標示）；"
+                "點量測矩形 ↔ 點合併顯示的孔，兩邊會互相鎖定對應，"
+                "方便對照「矩形編號 ↔ 哪一區的哪個孔」。")
+            c5 = cell(
+                "📄 上傳 NC 檔（Operation 路徑）",
+                "載入 LCH 加工 .nc 程式（可多選），Operation 依出現順序"
+                "編為 1~4 並分色畫出加工路徑；灰虛線＝定位移動，"
+                "StartJob→AbortJob 之間視為加工（微孔振鏡批次不在 NC 內）。"
+                "<br><br>上方並顯示各 Operation 的加工段數與迴圈處數；"
+                ".nc 同資料夾若有 Operation.csv，會自動帶出每處迴圈的"
+                "實際重複次數（CutRepeat）。")
+            c6 = cell(
+                "📏 載入 DXF 檔＋補償檔（.CAL）",
+                "DXF 圖形中心自動鎖定到第一象限 99×99、間距 1mm 方格的"
+                "正中心；點任一方格，右側顯示該格是第幾個 X、第幾個 Y；"
+                "按住 Shift 點另一格＝矩形範圍選取。<br><br>"
+                "DXF 分頁內可再「📂 載入補償檔 (.CAL)」：點方格查看該點 "
+                "X/Y 補償值（µm）、輸入增減量暫存（可範圍整體偏移），"
+                "並匯出修改後的 .CAL；DXF 頁選好格位可一鍵"
+                "「➡ 移至補償檔對應格位」。")
+            for i, c in enumerate((c1, c2, c3, c4, c5, c6)):
+                grid.addWidget(c, 1 + i // 3, i % 3,
+                               QtCore.Qt.AlignTop)
+            for col in range(3):
+                grid.setColumnStretch(col, 1)
+            grid.setRowStretch(2, 1)
+
+            hint = QtWidgets.QScrollArea()
+            hint.setWidgetResizable(True)
+            hint.setFrameShape(QtWidgets.QFrame.NoFrame)
+            hint.setWidget(inner)
+            self.stack.addWidget(hint)   # 說明頁直接顯示，不佔分頁籤
             first = hint
         if first is not None:
             self._select(first)

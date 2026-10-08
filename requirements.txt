@@ -11,3 +11,4 @@ plotly
 PyQt5
 pyqtgraph
 pyqtdarktheme
+ezdxf           # 讀取 DXF 檔（DXF 方格對位分頁）
