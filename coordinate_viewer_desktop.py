@@ -1759,7 +1759,8 @@ class MeasTab(QtWidgets.QWidget):
         _spec_lbl = QtWidgets.QLabel(
             "🔴 超規紅標（輸入單位：mm；欄位輸入 0＝不檢查）　"
             "X/Y中心超規判定：量測值−CAD值＞上限、量測值−CAD值＜下限；　"
-            "間距/高度超規判定：量測值＞上限、量測值＜下限")
+            "間距/高度超規判定：量測值＞上限、量測值＜下限。　"
+            "間距＝孔的X方向尺寸、高度＝孔的Y方向尺寸（見右側示意圖）")
         _spec_lbl.setWordWrap(True)
         rv.addWidget(_spec_lbl)
         sg = QtWidgets.QGridLayout()
@@ -1790,9 +1791,10 @@ class MeasTab(QtWidgets.QWidget):
                 return "0", "0"
             return _fmt(cad + 0.002), _fmt(cad - 0.0005)
 
+        disp = {"間距": "間距(X)", "高度": "高度(Y)"}   # 標示孔的軸向尺寸
         for lab, col, mode, r, c in items:
             dup, dlo = _defaults(lab, mode)
-            sg.addWidget(QtWidgets.QLabel(lab + "："), r, c)
+            sg.addWidget(QtWidgets.QLabel(disp.get(lab, lab) + "："), r, c)
             sg.addWidget(QtWidgets.QLabel("上限"), r, c + 1)
             up = QtWidgets.QLineEdit(dup)
             up.setFixedWidth(70)
@@ -1813,7 +1815,14 @@ class MeasTab(QtWidgets.QWidget):
         ap.setStyleSheet(big_btn)
         ap.clicked.connect(self.apply)
         sg.addWidget(ap, 0, 11, 2, 1)      # 跨兩列，放在右側
-        sg.setColumnStretch(12, 1)
+        ex = QtWidgets.QPushButton("📊 數據整理")
+        ex.setStyleSheet(big_btn)
+        ex.setToolTip("依刀具尺寸（間距/高度 CAD 值）分案件，"
+                      "輸出 X/Y 量測數據＋統計＋散佈圖的 Excel")
+        ex.clicked.connect(self.export_summary)
+        sg.addWidget(ex, 0, 12, 2, 1)
+        sg.addWidget(self._hole_legend(), 0, 13, 2, 1)
+        sg.setColumnStretch(14, 1)
         rv.addLayout(sg)
 
         # 兩個大圓角按鈕各佔一半：產生各項分佈圖（左） / 產生疊合圖（右）
@@ -1879,6 +1888,175 @@ class MeasTab(QtWidgets.QWidget):
         lay.addWidget(split, 1)
 
         self.apply()
+
+    def _hole_legend(self):
+        """小示意圖：一個孔（方框），水平雙箭頭＝間距(X)、垂直雙箭頭＝高度(Y)。"""
+        pm = QtGui.QPixmap(170, 86)
+        pm.fill(QtCore.Qt.transparent)
+        qp = QtGui.QPainter(pm)
+        qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        hole = QtCore.QRectF(30, 12, 58, 50)
+        qp.setPen(QtGui.QPen(QtGui.QColor("#6ab7ff"), 2))
+        qp.setBrush(QtGui.QColor(53, 184, 255, 36))
+        qp.drawRect(hole)
+
+        def arrow(x1, y1, x2, y2, color):
+            qp.setPen(QtGui.QPen(QtGui.QColor(color), 2))
+            qp.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+            a = 4.0
+            if y1 == y2:      # 水平：兩端箭頭
+                qp.drawLine(QtCore.QPointF(x1, y1),
+                            QtCore.QPointF(x1 + a, y1 - a))
+                qp.drawLine(QtCore.QPointF(x1, y1),
+                            QtCore.QPointF(x1 + a, y1 + a))
+                qp.drawLine(QtCore.QPointF(x2, y2),
+                            QtCore.QPointF(x2 - a, y2 - a))
+                qp.drawLine(QtCore.QPointF(x2, y2),
+                            QtCore.QPointF(x2 - a, y2 + a))
+            else:             # 垂直
+                qp.drawLine(QtCore.QPointF(x1, y1),
+                            QtCore.QPointF(x1 - a, y1 + a))
+                qp.drawLine(QtCore.QPointF(x1, y1),
+                            QtCore.QPointF(x1 + a, y1 + a))
+                qp.drawLine(QtCore.QPointF(x2, y2),
+                            QtCore.QPointF(x2 - a, y2 - a))
+                qp.drawLine(QtCore.QPointF(x2, y2),
+                            QtCore.QPointF(x2 + a, y2 - a))
+        f = qp.font()
+        f.setPointSize(8)
+        qp.setFont(f)
+        # 間距 = 孔的 X 方向尺寸（孔內水平雙箭頭 + 下方文字）
+        yc = hole.center().y()
+        arrow(hole.left() + 3, yc, hole.right() - 3, yc, "#ffd43b")
+        qp.setPen(QtGui.QColor("#ffd43b"))
+        qp.drawText(QtCore.QRectF(0, 64, 118, 20),
+                    QtCore.Qt.AlignHCenter, "間距＝X")
+        # 高度 = 孔的 Y 方向尺寸（右側垂直雙箭頭 + 文字）
+        xr = hole.right() + 12
+        arrow(xr, hole.top(), xr, hole.bottom(), "#2ecc71")
+        qp.setPen(QtGui.QColor("#2ecc71"))
+        qp.drawText(QtCore.QRectF(xr + 6, yc - 9, 64, 18),
+                    QtCore.Qt.AlignVCenter, "高度＝Y")
+        qp.end()
+        lg = QtWidgets.QLabel()
+        lg.setPixmap(pm)
+        lg.setToolTip("間距＝孔的 X 方向尺寸；高度＝孔的 Y 方向尺寸")
+        return lg
+
+    def export_summary(self):
+        """數據整理：依刀具尺寸（間距/高度 CAD 值，µm）把量測分成案件，
+        輸出 Excel——各案件的 X間距/Y高度量測值(mm)、MAX/MIN/AVG、散佈圖。"""
+        try:
+            import openpyxl
+            from openpyxl.chart import ScatterChart, Series, Reference
+            from openpyxl.utils import get_column_letter
+        except ImportError:
+            QtWidgets.QMessageBox.warning(
+                self, "缺少 openpyxl 套件",
+                "輸出 Excel 需要 openpyxl。\n請重新執行 start_desktop.bat "
+                "自動安裝，或手動 pip install openpyxl。")
+            return
+        need = ["間距(量測值)", "間距(CAD值)", "高度(量測值)", "高度(CAD值)"]
+        miss = [c for c in need if c not in self.mdf.columns]
+        if miss:
+            QtWidgets.QMessageBox.warning(
+                self, "數據整理", "缺少欄位：" + "、".join(miss))
+            return
+        sx = pd.to_numeric(self.mdf["間距(量測值)"], errors="coerce")
+        sy = pd.to_numeric(self.mdf["高度(量測值)"], errors="coerce")
+        cx = pd.to_numeric(self.mdf["間距(CAD值)"], errors="coerce")
+        cy = pd.to_numeric(self.mdf["高度(CAD值)"], errors="coerce")
+        valid = cx.notna() & cy.notna()
+        keys = list(zip((cx * 1000).round(), (cy * 1000).round()))
+        cases = []          # (間距um, 高度um, xs, ys) 依出現順序
+        seen = []
+        for k, v in zip(keys, valid):
+            if v and k not in seen:
+                seen.append(k)
+        for k in seen:
+            m = valid & pd.Series([kk == k for kk in keys],
+                                  index=self.mdf.index)
+            xs = sx[m].dropna().tolist()
+            ys = sy[m].dropna().tolist()
+            if xs or ys:
+                cases.append((int(k[0]), int(k[1]), xs, ys))
+        if not cases:
+            QtWidgets.QMessageBox.warning(
+                self, "數據整理", "沒有可整理的資料（CAD 值皆為空）。")
+            return
+        base = os.path.splitext(self.fname)[0] + "_數據整理.xlsx"
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "輸出數據整理 Excel", base, "Excel (*.xlsx)")
+        if not p:
+            return
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "數據整理"
+        cn = "一二三四五六七八九十"
+        HID = 40                      # 隱藏的序號欄起點（供散佈圖 X 軸）
+        for i, (ku, kv, xs, ys) in enumerate(cases):
+            c0 = 1 + i * 3            # 資料欄：A/B、D/E、G/H…
+            nm = cn[i] if i < len(cn) else str(i + 1)
+            ws.cell(1, c0, f"案件{nm}_{ku}x{kv}")
+            ws.cell(2, c0, f"X{i + 1}")
+            ws.cell(2, c0 + 1, f"Y{i + 1}")
+            for r, v in enumerate(xs, 3):
+                ws.cell(r, c0, v)
+            for r, v in enumerate(ys, 3):
+                ws.cell(r, c0 + 1, v)
+            ws.column_dimensions[get_column_letter(c0)].width = 10
+            ws.column_dimensions[get_column_letter(c0 + 1)].width = 10
+            # MAX / MIN / AVG 區塊（H/I、K/L…）
+            s0 = 8 + i * 3
+            for lab, row, fx, fy in (
+                    ("MAX", 3, max, max), ("MIN", 5, min, min),
+                    ("AVG", 7, (lambda a: sum(a) / len(a)),
+                     (lambda a: sum(a) / len(a)))):
+                ws.cell(row, s0, f"X{i + 1} {lab}")
+                ws.cell(row, s0 + 1, f"Y{i + 1} {lab}")
+                ws.cell(row + 1, s0, fx(xs) if xs else None)
+                ws.cell(row + 1, s0 + 1, fy(ys) if ys else None)
+            # 隱藏序號欄（圖表 X 軸用）
+            ic = HID + i
+            ws.cell(2, ic, f"idx{i + 1}")
+            for r in range(max(len(xs), len(ys))):
+                ws.cell(3 + r, ic, r)
+            ws.column_dimensions[get_column_letter(ic)].hidden = True
+            # 散佈圖：Xi / Yi（每案件一列，往下疊）
+            row0 = 10 + i * 15
+            for j, (lab, col, n) in enumerate(
+                    ((f"X{i + 1}", c0, len(xs)),
+                     (f"Y{i + 1}", c0 + 1, len(ys)))):
+                if n == 0:
+                    continue
+                ch = ScatterChart()
+                ch.title = lab
+                ch.legend = None
+                ch.width = 13.5
+                ch.height = 7.2
+                xref = Reference(ws, min_col=ic, min_row=3, max_row=2 + n)
+                yref = Reference(ws, min_col=col, min_row=3, max_row=2 + n)
+                ser = Series(yref, xref, title=lab)
+                ser.marker.symbol = "circle"
+                ser.marker.size = 4
+                ser.graphicalProperties.line.noFill = True
+                ch.series.append(ser)
+                ws.add_chart(ch, f"{get_column_letter(7 + j * 7)}{row0}")
+        try:
+            wb.save(p)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, "輸出失敗",
+                f"{e}\n\n若檔案正被 Excel 開啟，請先關閉再試。")
+            return
+        lines = "\n".join(
+            f"　案件{cn[i] if i < len(cn) else i + 1}_{ku}x{kv}："
+            f"X {len(xs)} 筆、Y {len(ys)} 筆"
+            for i, (ku, kv, xs, ys) in enumerate(cases))
+        QtWidgets.QMessageBox.information(
+            self, "數據整理完成",
+            f"已輸出：{os.path.basename(p)}\n\n共 {len(cases)} 個案件"
+            f"（依 間距×高度 CAD 值分組，單位 µm）：\n{lines}")
 
     def _anchored_panels(self):
         """回傳這個量測檔已被錨定的面板編號集合（錨點以檔名為鍵）。"""

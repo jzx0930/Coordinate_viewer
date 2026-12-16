@@ -1,14 +1,9 @@
-# 共用
+# 桌面版 (coordinate_viewer_desktop.py, PyQt5 + pyqtgraph)
 pandas
 numpy
-openpyxl        # 讀取量測 .xlsx 檔
-
-# 網頁版 (coordinate_viewer.py, Streamlit)
-streamlit
-plotly
-
-# 桌面版 (coordinate_viewer_desktop.py, PyQt5 + pyqtgraph)
 PyQt5
 pyqtgraph
-pyqtdarktheme
+openpyxl        # 讀取量測 .xlsx、輸出數據整理 Excel
 ezdxf           # 讀取 DXF 檔（DXF 方格對位分頁）
+# 選配：深色主題（僅支援 Python <=3.11；沒裝也能跑，程式內建深色 fallback）
+# pyqtdarktheme

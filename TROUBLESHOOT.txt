@@ -1,0 +1,44 @@
+﻿================= 安裝／下載失敗排除指南 =================
+
+先打開同資料夾的 install_log.txt（或 packages_download_log.txt），
+看「ONLINE install / OFFLINE install / pip download」區段最後幾行的
+ERROR 訊息，通常已寫明原因。以下對照處理，完成後重新雙擊原本的 bat。
+
+【1】沒有網路，或公司 Proxy 擋住 pip
+    訊息特徵：Connection error、timed out、Could not find a version
+    解法：確認可上網；若走公司 Proxy，開 cmd 手動執行：
+    py -m pip install pandas numpy pyqtgraph PyQt5 openpyxl ezdxf --proxy http://帳號:密碼@proxy主機:連接埠
+
+【2】SSL 憑證錯誤（公司網路攔截 HTTPS 常見）
+    訊息特徵：SSL: CERTIFICATE_VERIFY_FAILED
+    解法：
+    py -m pip install pandas numpy pyqtgraph PyQt5 openpyxl ezdxf --trusted-host pypi.org --trusted-host files.pythonhosted.org
+
+【3】權限不足
+    訊息特徵：Access is denied、Permission denied、WinError 5
+    解法：改用使用者目錄安裝：
+    py -m pip install pandas numpy pyqtgraph PyQt5 openpyxl ezdxf --user
+    或對 bat 按右鍵「以系統管理員身分執行」。
+
+【4】Python 版本不合（建議 3.9 ~ 3.13，離線包是配 3.12）
+    訊息特徵：Could not find a version / 嘗試原始碼編譯失敗
+    解法：安裝資料夾附的 python-3.12.10-amd64.exe
+    （安裝時務必勾選 Add python.exe to PATH），再重跑 bat。
+    log 的「Python environment」區段可看到目前版本。
+
+【5】pip 本身損壞
+    訊息特徵：No module named pip
+    解法：py -m ensurepip --upgrade   之後重跑 bat。
+
+【6】磁碟空間不足或防毒軟體攔截
+    訊息特徵：No space left、檔案被佔用
+    解法：清出空間；暫時關閉防毒，或將 Python 資料夾加入白名單。
+
+【離線安裝說明】
+    只要資料夾裡有 packages 子資料夾，start_desktop.bat 會自動
+    「離線安裝」完全不連網（packages 由 download_packages.bat
+    在有網路的電腦產生，內容對應 Python 3.12 / 64 位元）。
+
+【手動安裝指令（任何情況皆可嘗試，開 cmd 貼上）】
+    py -m pip install pandas numpy pyqtgraph PyQt5 openpyxl ezdxf
+===========================================================
