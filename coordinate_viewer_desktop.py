@@ -1948,7 +1948,6 @@ class MeasTab(QtWidgets.QWidget):
         輸出 Excel——各案件的 X間距/Y高度量測值(mm)、MAX/MIN/AVG、散佈圖。"""
         try:
             import openpyxl
-            from openpyxl.chart import ScatterChart, Series, Reference
             from openpyxl.utils import get_column_letter
         except ImportError:
             QtWidgets.QMessageBox.warning(
@@ -1993,7 +1992,6 @@ class MeasTab(QtWidgets.QWidget):
         ws = wb.active
         ws.title = "數據整理"
         cn = "一二三四五六七八九十"
-        HID = 40                      # 隱藏的序號欄起點（供散佈圖 X 軸）
         for i, (ku, kv, xs, ys) in enumerate(cases):
             c0 = 1 + i * 3            # 資料欄：A/B、D/E、G/H…
             nm = cn[i] if i < len(cn) else str(i + 1)
@@ -2016,32 +2014,6 @@ class MeasTab(QtWidgets.QWidget):
                 ws.cell(row, s0 + 1, f"Y{i + 1} {lab}")
                 ws.cell(row + 1, s0, fx(xs) if xs else None)
                 ws.cell(row + 1, s0 + 1, fy(ys) if ys else None)
-            # 隱藏序號欄（圖表 X 軸用）
-            ic = HID + i
-            ws.cell(2, ic, f"idx{i + 1}")
-            for r in range(max(len(xs), len(ys))):
-                ws.cell(3 + r, ic, r)
-            ws.column_dimensions[get_column_letter(ic)].hidden = True
-            # 散佈圖：Xi / Yi（每案件一列，往下疊）
-            row0 = 10 + i * 15
-            for j, (lab, col, n) in enumerate(
-                    ((f"X{i + 1}", c0, len(xs)),
-                     (f"Y{i + 1}", c0 + 1, len(ys)))):
-                if n == 0:
-                    continue
-                ch = ScatterChart()
-                ch.title = lab
-                ch.legend = None
-                ch.width = 13.5
-                ch.height = 7.2
-                xref = Reference(ws, min_col=ic, min_row=3, max_row=2 + n)
-                yref = Reference(ws, min_col=col, min_row=3, max_row=2 + n)
-                ser = Series(yref, xref, title=lab)
-                ser.marker.symbol = "circle"
-                ser.marker.size = 4
-                ser.graphicalProperties.line.noFill = True
-                ch.series.append(ser)
-                ws.add_chart(ch, f"{get_column_letter(7 + j * 7)}{row0}")
         try:
             wb.save(p)
         except Exception as e:  # noqa: BLE001
